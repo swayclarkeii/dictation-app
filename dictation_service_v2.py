@@ -26,14 +26,14 @@ try:
     import numpy as np
     from pynput import keyboard
     from pynput.keyboard import Key, Controller
-    import whisper
     import openai
+    from groq import Groq
     from dotenv import load_dotenv
     import rumps
 except ImportError as e:
     print(f"Missing dependency: {e}")
     print("\nPlease install required packages:")
-    print("pip install sounddevice soundfile numpy pynput openai-whisper openai python-dotenv rumps")
+    print("pip install sounddevice soundfile numpy pynput openai groq python-dotenv rumps")
     sys.exit(1)
 
 # Load environment variables from .env file
@@ -41,13 +41,21 @@ load_dotenv()
 
 # Configuration
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+
 if not OPENAI_API_KEY:
     print("❌ Error: OPENAI_API_KEY not found!")
-    print("\nPlease create a .env file in the same directory as this script with:")
+    print("\nPlease add to .env file:")
     print("OPENAI_API_KEY=your-api-key-here")
     sys.exit(1)
 
-WHISPER_MODEL_SIZE = "base"  # tiny, base, small, medium, large
+if not GROQ_API_KEY:
+    print("❌ Error: GROQ_API_KEY not found!")
+    print("\nPlease add to .env file:")
+    print("GROQ_API_KEY=your-api-key-here")
+    print("\nGet a free key at: https://console.groq.com/keys")
+    sys.exit(1)
+
 SAMPLE_RATE = 16000
 CHANNELS = 1
 
@@ -197,12 +205,11 @@ class DictationService:
         self.audio_queue = queue.Queue()
         self.recording_stream = None
 
-        print("Loading Whisper model...")
-        self.whisper_model = whisper.load_model(WHISPER_MODEL_SIZE)
-        print(f"Whisper model '{WHISPER_MODEL_SIZE}' loaded successfully")
-
-        # Initialize OpenAI client
+        # Initialize API clients
+        print("Initializing API clients...")
         self.openai_client = openai.OpenAI(api_key=OPENAI_API_KEY)
+        self.groq_client = Groq(api_key=GROQ_API_KEY)
+        print("✅ OpenAI (Whisper API) + Groq (cleaning) ready")
 
     def show_notification(self, title, message, sound=True):
         """Show macOS notification banner"""
@@ -277,43 +284,31 @@ class DictationService:
         # Process in background thread
         threading.Thread(target=self.process_audio, daemon=True).start()
 
-    def transcribe_audio_chunked(self, audio_array, chunk_duration=60):
-        """Transcribe long audio by splitting into chunks to avoid memory issues"""
+    def transcribe_audio(self, audio_array):
+        """Transcribe audio using OpenAI Whisper API"""
         audio_duration = len(audio_array) / SAMPLE_RATE
 
-        # If audio is short enough, transcribe normally
-        if audio_duration <= 180:  # 3 minutes
-            temp_audio_path = os.path.join(self.temp_dir, f"recording_{int(time.time())}.wav")
-            sf.write(temp_audio_path, audio_array, SAMPLE_RATE)
-            result = self.whisper_model.transcribe(temp_audio_path)
-            os.remove(temp_audio_path)
-            return result["text"].strip()
+        # Save audio to temporary file
+        temp_audio_path = os.path.join(self.temp_dir, f"recording_{int(time.time())}.wav")
+        sf.write(temp_audio_path, audio_array, SAMPLE_RATE)
 
-        # For long audio, chunk it
-        print(f"⚠️  Long recording ({audio_duration:.1f}s) detected - using chunked transcription", flush=True)
-        chunk_samples = chunk_duration * SAMPLE_RATE
-        num_chunks = int(np.ceil(len(audio_array) / chunk_samples))
+        try:
+            print(f"🔄 Sending {audio_duration:.1f}s audio to OpenAI Whisper API...", flush=True)
 
-        transcripts = []
-        for i in range(num_chunks):
-            start_idx = i * chunk_samples
-            end_idx = min((i + 1) * chunk_samples, len(audio_array))
-            chunk = audio_array[start_idx:end_idx]
+            with open(temp_audio_path, "rb") as audio_file:
+                response = self.openai_client.audio.transcriptions.create(
+                    model="whisper-1",
+                    file=audio_file,
+                    response_format="text"
+                )
 
-            # Save and transcribe chunk
-            chunk_path = os.path.join(self.temp_dir, f"chunk_{i}_{int(time.time())}.wav")
-            sf.write(chunk_path, chunk, SAMPLE_RATE)
-
-            print(f"🔄 Transcribing chunk {i+1}/{num_chunks}...", flush=True)
-            result = self.whisper_model.transcribe(chunk_path)
-            transcripts.append(result["text"].strip())
-
-            os.remove(chunk_path)
-
-        # Combine all transcripts
-        combined_text = " ".join(transcripts)
-        print(f"✅ Combined {num_chunks} chunks into full transcript", flush=True)
-        return combined_text
+            return response.strip()
+        finally:
+            # Clean up temp file
+            try:
+                os.remove(temp_audio_path)
+            except:
+                pass
 
     def process_audio(self):
         """Transcribe and clean audio"""
@@ -330,8 +325,8 @@ class DictationService:
             audio_max = np.max(np.abs(audio_array)) if len(audio_array) > 0 else 0
             print(f"🎤 Audio captured: {audio_duration:.2f}s, max amplitude: {audio_max:.4f}, chunks: {len(self.audio_data)}", flush=True)
 
-            print("🔄 Transcribing with Whisper...", flush=True)
-            raw_text = self.transcribe_audio_chunked(audio_array)
+            print("🔄 Transcribing with OpenAI Whisper API...", flush=True)
+            raw_text = self.transcribe_audio(audio_array)
 
             print(f"📝 Raw transcript: {raw_text[:100]}...", flush=True)
             print(f"📝 Raw transcript (full length: {len(raw_text)} chars)", flush=True)
@@ -354,12 +349,6 @@ class DictationService:
 
             self.paste_text(cleaned_text)
 
-            # Clean up
-            try:
-                os.remove(temp_audio_path)
-            except:
-                pass
-
             # Update status
             self.menu_app.update_status("Ready")
             self.show_notification("✅ Done!", "Text pasted successfully", sound=True)
@@ -372,12 +361,12 @@ class DictationService:
             self.show_notification("❌ Error", f"Processing failed: {str(e)[:50]}", sound=False)
 
     def clean_transcript(self, raw_text):
-        """Clean transcript using OpenAI"""
+        """Clean transcript using Groq (ultra-fast inference)"""
         try:
-            print("✨ Cleaning transcript...")
+            print("✨ Cleaning transcript with Groq...", flush=True)
 
-            response = self.openai_client.chat.completions.create(
-                model="gpt-4o-mini",
+            response = self.groq_client.chat.completions.create(
+                model="llama-3.1-8b-instant",
                 messages=[
                     {"role": "system", "content": CLEANING_PROMPT},
                     {"role": "user", "content": raw_text}
